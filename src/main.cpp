@@ -120,9 +120,19 @@ Capabilities ProbeCapabilities() {
     std::wstring rt  = JoinPath(SubDirPath(cfgpaths::kRuntimeDir), L"onnxruntime.dll");
     std::wstring mdl = JoinPath(SubDirPath(cfgpaths::kModelDir), L"rec.onnx");
     std::wstring dic = JoinPath(SubDirPath(cfgpaths::kModelDir), L"ppocr_keys_v1.txt");
-    c.c2Model = FileExists(rt) && FileExists(mdl) && FileExists(dic);
 
-    if (!c.c2Model) c.note = L"未找到模型，图片文字识别不可用";
+    std::wstring missing;
+    auto Check = [&missing](const std::wstring& p, const wchar_t* rel) {
+        if (FileExists(p)) return;
+        if (!missing.empty()) missing += L"、";
+        missing += rel;
+    };
+    Check(rt,  L"runtime\\onnxruntime.dll");
+    Check(mdl, L"model\\rec.onnx");
+    Check(dic, L"model\\ppocr_keys_v1.txt");
+    c.c2Model = missing.empty();
+
+    if (!c.c2Model) c.note = L"未找到模型文件：" + missing + L"（图片文字识别不可用）";
     return c;
 }
 

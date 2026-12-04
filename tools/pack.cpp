@@ -42,9 +42,11 @@ struct CompressApi {
             nt, "RtlGetCompressionWorkSpaceSize");
         if (!compress || !wsSize) return false;
 
-        // XPRESS_HUFF(4) 压得动但本机 ntdll 解不开（0xC00000E8 / 0xC0000242），不用；
-        // XPRESS(3) 与 LZNT1(2) 都往返验证通过，优先 XPRESS
-        for (unsigned short f : { kFmtXpress, kFmtLznt1 }) {
+        // XPRESS_HUFF(4) 压得动但本机 ntdll 解不开（0xC00000E8 / 0xC0000242），不用。
+        // XPRESS(3) 虽压得更小，但 RtlDecompressBuffer 的 XPRESS 支持从 Win8 才有；
+        // 在 Win7/2008R2 等系统上会返回 0xC000025F，导致资源释放失败。
+        // 默认优先 LZNT1(2)，全平台可用；XPRESS 仅作为 LZNT1 不可用时的兜底。
+        for (unsigned short f : { kFmtLznt1, kFmtXpress }) {
             unsigned long b = 0, s = 0;
             if (wsSize(f, &b, &s) == 0) {
                 ws.resize(s + b + 64);

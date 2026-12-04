@@ -9,6 +9,7 @@
 // 启动时读自己的文件：尾标存在 -> 逐个比对数据目录下的文件，缺失或大小不符才写盘。
 // 依赖齐全时这一步只读 20 字节，不复制任何东西。
 #include "common.h"
+#include <cstdio>
 
 namespace {
 
@@ -62,12 +63,34 @@ bool EnsureDirTree(const std::wstring& dir) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+// 只比大小不够：上次写一半或被安全软件替换过的同大小残文件会被误判为有效。
+// 这里对有明确魔数的资源做一次轻量校验。
+bool ContentLooksValid(const std::wstring& path) {
+    if (path.size() >= 4 && path.compare(path.size() - 4, 4, L".dll") == 0) {
+        HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return false;
+        unsigned char head[2] = {0};
+        DWORD got = 0;
+        bool ok = ReadFile(f, head, 2, &got, nullptr) && got == 2 && head[0] == 'M' && head[1] == 'Z';
+        CloseHandle(f);
+        return ok;
+    }
+    return true;
+}
+
 bool ExistingSizeMatches(const std::wstring& path, unsigned long long size) {
     WIN32_FILE_ATTRIBUTE_DATA fad{};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return false;
     if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;
     unsigned long long have = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-    return have == size;
+    return have == size && ContentLooksValid(path);
+}
+
+std::wstring HexStatus(long st) {
+    wchar_t b[16];
+    swprintf(b, 16, L"0x%08X", (unsigned int)st);
+    return b;
 }
 
 }  // namespace
@@ -120,6 +143,10 @@ int ExtractBundledResources(std::wstring& note) {
 
     std::vector<unsigned char> buf;
     std::wstring fail;
+    auto AddFail = [&fail](const std::wstring& msg) {
+        if (!fail.empty()) fail += L"；";
+        fail += msg;
+    };
     int extracted = 0;
     unsigned long long cur = payloadOff;
 
@@ -164,7 +191,7 @@ int ExtractBundledResources(std::wstring& note) {
             HANDLE out = CreateFileW(dest.c_str(), GENERIC_WRITE, 0, nullptr,
                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (out == INVALID_HANDLE_VALUE) {
-                fail = L"数据目录不可写";
+                AddFail(L"无法写入 " + rel + L"（数据目录不可写或被拦截）");
             } else {
                 bool ok = true;
                 if (flag == 0) {
@@ -186,6 +213,7 @@ int ExtractBundledResources(std::wstring& note) {
                     // 压缩条目一次性读入内存再解压（最大也就 11MB 量级）
                     std::vector<unsigned char> packed((size_t)stored);
                     if (!ReadAt(f, cur, packed.data(), (DWORD)packed.size())) {
+                        AddFail(L"读取内嵌资源失败：" + rel);
                         ok = false;
                     } else {
                         std::vector<unsigned char> plain((size_t)fsize + 4096);
@@ -195,6 +223,10 @@ int ExtractBundledResources(std::wstring& note) {
                                              packed.data(), (unsigned long)packed.size(),
                                              &finalSize);
                         if (st != 0 || (unsigned long long)finalSize != fsize) {
+                            // XPRESS(3) 需要 Win8+ 的 ntdll；老系统或加固环境会在这里失败。
+                            // 不能静默跳过，否则状态栏会误报「已释放 N 个资源文件」。
+                            AddFail(L"解压 " + rel + L" 失败（格式 " + std::to_wstring(flag) +
+                                    L"，NTSTATUS " + HexStatus(st) + L"）");
                             ok = false;
                         } else {
                             // 分块写出，避免一次 WriteFile 超过 DWORD 范围
@@ -210,7 +242,9 @@ int ExtractBundledResources(std::wstring& note) {
                         }
                     }
                 } else {
-                    ok = false;   // v2 条目但拿不到解压函数：不写半截文件
+                    // v2 条目但拿不到解压函数：不写半截文件
+                    AddFail(L"无法解压 " + rel + L"（系统缺少 RtlDecompressBuffer）");
+                    ok = false;
                 }
                 CloseHandle(out);
                 if (ok) ++extracted;
@@ -222,7 +256,11 @@ int ExtractBundledResources(std::wstring& note) {
 
     CloseHandle(f);
 
-    if (extracted > 0) note = L"已释放 " + std::to_wstring(extracted) + L" 个资源文件";
-    else if (!fail.empty()) note = fail;
+    if (fail.empty()) {
+        if (extracted > 0) note = L"已释放 " + std::to_wstring(extracted) + L" 个资源文件";
+    } else {
+        // 只要有失败就不能只报「已释放 N 个」——那会让人误以为模型齐全。
+        note = L"释放资源异常（成功 " + std::to_wstring(extracted) + L" 个）：" + fail;
+    }
     return extracted;
 }
