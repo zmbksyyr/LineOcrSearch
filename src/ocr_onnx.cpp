@@ -1,14 +1,20 @@
-// ocr_onnx.cpp - C2 模型识别：只做「鼠标所在行右侧」的投影定位 + 归一化 + CTC 解码
+// ocr_onnx.cpp - C2 识别门面：优先随包 ONNX 模型，模型不可用时降级到 Windows 原生 OCR
 //
 // 行定位不依赖检测模型：以鼠标 Y 为锚点，只统计鼠标右侧的墨迹，
 // 找到真正包含鼠标的那一行；右侧没有字、或第一个字离鼠标太远，都直接失败。
+// 这条定位逻辑是纯像素运算，两个后端共用。
 #include "common.h"
+#include "ocr_winrt.h"
 #include "../vendor/onnxruntime_c_api.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
 #include <mutex>
 #include <atomic>
+
+// ---------------- 后端选择 ----------------
+enum class OcrBackend { None, Onnx, WinRT };
+static OcrBackend g_backend = OcrBackend::None;
 
 // ---------------- ORT 全局状态 ----------------
 
@@ -92,10 +98,8 @@ static bool Fail(std::wstring& err, const wchar_t* msg) {
     return false;
 }
 
-bool OcrInit(std::wstring& err) {
-    std::lock_guard<std::mutex> lock(g_initMutex);
-    if (g_ready) return true;
-
+// 只做 ONNX 一侧的初始化；返回 false 时 err 写明原因，由 OcrInit 决定是否降级。
+static bool InitOnnxEngine(std::wstring& err) {
     std::wstring dllPath = JoinPath(SubDirPath(cfgpaths::kRuntimeDir), L"onnxruntime.dll");
     std::wstring mdlPath = JoinPath(SubDirPath(cfgpaths::kModelDir), L"rec.onnx");
     std::wstring dicPath = JoinPath(SubDirPath(cfgpaths::kModelDir), L"ppocr_keys_v1.txt");
@@ -157,6 +161,47 @@ bool OcrInit(std::wstring& err) {
     return true;
 }
 
+bool OcrInit(std::wstring& err) {
+    std::lock_guard<std::mutex> lock(g_initMutex);
+    if (g_ready) return true;
+
+    // 1) 先试随包模型。系统原因（缺运行库、DLL 被拦截、模型损坏/版本不符）都会走失败分支。
+    std::wstring onnxErr;
+    if (InitOnnxEngine(onnxErr)) {
+        g_backend = OcrBackend::Onnx;
+        return true;
+    }
+
+    // 失败路径上清理可能已经拿到的资源，避免半初始化状态残留。
+    if (g_ort) {
+        if (g_mem) { g_ort->ReleaseMemoryInfo(g_mem); g_mem = nullptr; }
+        if (g_sess) { g_ort->ReleaseSession(g_sess); g_sess = nullptr; }
+        if (g_opts) { g_ort->ReleaseSessionOptions(g_opts); g_opts = nullptr; }
+        if (g_env) { g_ort->ReleaseEnv(g_env); g_env = nullptr; }
+    }
+    if (g_dll) { FreeLibrary(g_dll); g_dll = nullptr; }
+    g_ort = nullptr;
+    g_dict.clear();
+    g_ready = false;
+
+    // 2) 降级到 Windows 原生 OCR（Windows.Media.Ocr，Win10+ 自带）。
+    if (OcrWinrtAvailable()) {
+        g_backend = OcrBackend::WinRT;
+        g_ready = true;
+        std::wstring lang = OcrWinrtLanguage();
+        g_info = L"系统 OCR 就绪（Windows.Media.Ocr" +
+                 (lang.empty() ? std::wstring() : L" · " + lang) + L"）";
+        if (!onnxErr.empty()) g_info += L" · 模型未启用";
+        return true;
+    }
+
+    g_backend = OcrBackend::None;
+    err = onnxErr;
+    if (!err.empty()) err += L"；";
+    err += L"系统 OCR 也不可用（需要 Windows 10 及以上，并安装中文识别语言包）";
+    return false;
+}
+
 void OcrShutdown() {
     std::lock_guard<std::mutex> lock(g_initMutex);
     if (g_ort) {
@@ -167,9 +212,11 @@ void OcrShutdown() {
     }
     if (g_dll) { FreeLibrary(g_dll); g_dll = nullptr; }
     g_ready = false;
+    g_backend = OcrBackend::None;
     g_ort = nullptr;
     g_dict.clear();
     g_info.clear();
+    OcrWinrtShutdown();
 }
 
 // ---------------- 灰度 + 右侧行定位 ----------------
@@ -595,6 +642,63 @@ static bool RecognizeSpan(const std::vector<unsigned char>& gray, int w, int h,
     return !text.empty();
 }
 
+// WinRT 分支：先用与 ONNX 相同的像素定位拿到「鼠标所在行 + 右侧列范围」，
+// 再让系统 OCR 认整张图，取重叠最大的那一行，用词框生成每字坐标。
+static bool RecognizeViaWinRT(const unsigned char* bgra, int w, int h,
+                              int mouseX, int mouseY,
+                              std::wstring& text, int* lineTop, int* lineBottom,
+                              std::vector<double>* charX, int* reject, float* confidence) {
+    std::vector<unsigned char> gray;
+    ToGray(bgra, w, h, gray);
+
+    RightLine line = FindRightLine(gray, w, h, mouseX, mouseY, reject);
+    if (!line.ok) return false;
+
+    std::vector<WinrtOcrLine> lines;
+    if (!OcrWinrtRecognize(bgra, w, h, lines) || lines.empty()) return false;
+
+    // 选与像素定位行纵向重叠最大的那一条；系统 OCR 的行框通常比投影行略高。
+    const WinrtOcrLine* best = nullptr;
+    double bestOv = 0.0;
+    for (const WinrtOcrLine& ln : lines) {
+        if (ln.words.empty()) continue;
+        float top = ln.y, bottom = ln.y + ln.h;
+        float a = (float)line.top, b = (float)line.bottom + 1.0f;
+        float ov = (std::min)(bottom, b) - (std::max)(top, a);
+        if (ov > bestOv) { bestOv = ov; best = &ln; }
+    }
+    if (!best) return false;
+
+    // 只保留落在定位列范围内的词：与 ONNX 分支「只认鼠标右侧那一列」保持一致。
+    std::wstring t;
+    std::vector<double> xs;
+    for (const WinrtOcrWord& wd : best->words) {
+        if (wd.text.empty()) continue;
+        float cx = wd.x + wd.w * 0.5f;
+        if (cx < (float)line.firstX - wd.w) continue;   // 词整体在锚点左侧
+        if (cx > (float)line.endX) break;               // 词按 x 排序，出了列范围就停
+        // 一个词可能含多个字符：按词框宽度均分给每个字。
+        size_t n = wd.text.size();
+        for (size_t i = 0; i < n; ++i) {
+            t.push_back(wd.text[i]);
+            xs.push_back((double)(wd.x + wd.w * ((float)i + 0.5f) / (float)n));
+        }
+    }
+    if (CountTextChars(t) < 1) return false;
+
+    text = t;
+    if (charX) {
+        if (xs.size() == t.size()) charX->swap(xs);
+        else charX->clear();
+    }
+    if (lineTop) *lineTop = line.top;
+    if (lineBottom) *lineBottom = line.bottom;
+    // WinRT 不返回置信度；给一个稳定的中上值，避免主流程的「低置信度」过滤误杀，
+    // 同时不让它盖过 UIA 的精确文字（智能模式里靠 src 而非置信度区分）。
+    if (confidence) *confidence = 0.80f;
+    return true;
+}
+
 bool OcrRecognizeBgra(const unsigned char* bgra, int w, int h,
                       int mouseX, int mouseY,
                       std::wstring& text, int* lineTop, int* lineBottom,
@@ -605,7 +709,13 @@ bool OcrRecognizeBgra(const unsigned char* bgra, int w, int h,
     if (lineBottom) *lineBottom = 0;
     if (reject) *reject = 0;
     if (confidence) *confidence = 0.0f;
-    if (!g_sess || !bgra || w <= 0 || h <= 0) return false;
+    if (!bgra || w <= 0 || h <= 0 || !g_ready) return false;
+
+    if (g_backend == OcrBackend::WinRT) {
+        return RecognizeViaWinRT(bgra, w, h, mouseX, mouseY,
+                                 text, lineTop, lineBottom, charX, reject, confidence);
+    }
+    if (g_backend != OcrBackend::Onnx || !g_sess) return false;
 
     std::vector<unsigned char> gray;
     ToGray(bgra, w, h, gray);

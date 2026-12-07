@@ -263,6 +263,7 @@ HICON MakeAppIcon(int size);
 struct Capabilities {
     bool c1Text      = false;  // 文字层
     bool c2Model     = false;  // 随包模型
+    bool c2WinRT     = false;  // Windows 原生 OCR（模型不可用时的后备）
     std::wstring note;         // 状态栏说明
 };
 Capabilities ProbeCapabilities();

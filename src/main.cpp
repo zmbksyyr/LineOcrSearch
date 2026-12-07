@@ -1,5 +1,6 @@
 // main.cpp - 主窗口、控件、自绘结果列表、后台搜索
 #include "common.h"
+#include "ocr_winrt.h"
 #include "theme.h"
 #include "app_state.h"
 #include "flatbutton.h"
@@ -131,8 +132,14 @@ Capabilities ProbeCapabilities() {
     Check(mdl, L"model\\rec.onnx");
     Check(dic, L"model\\ppocr_keys_v1.txt");
     c.c2Model = missing.empty();
+    // 模型不齐时还有 Windows 原生 OCR 兜底；探测一次，避免状态栏误报「不可用」。
+    c.c2WinRT = OcrWinrtAvailable();
 
-    if (!c.c2Model) c.note = L"未找到模型文件：" + missing + L"（图片文字识别不可用）";
+    if (!c.c2Model && c.c2WinRT) {
+        c.note = L"模型文件不全（" + missing + L"），已启用系统 OCR 后备";
+    } else if (!c.c2Model && !c.c2WinRT) {
+        c.note = L"未找到模型文件：" + missing + L"，且系统 OCR 不可用（图片文字识别不可用）";
+    }
     return c;
 }
 
@@ -631,11 +638,17 @@ static bool CaptureUiaCandidate(POINT p, PickCandidate& out) {
 
 static bool CaptureOcrCandidate(POINT p, PickCandidate& out, std::wstring& fail) {
     out = PickCandidate();
-    if (!g.caps.c2Model) { fail = L"图片识别不可用（缺模型）"; return false; }
-    if (!OcrReady()) {
-        std::wstring err;
-        if (!OcrInit(err)) { g.caps.c2Model = false; fail = err; return false; }
-    }
+    if (!g.caps.c2Model && !g.caps.c2WinRT) { fail = L"图片识别不可用（模型和系统 OCR 都不可用）"; return false; }
+        if (!OcrReady()) {
+            std::wstring err;
+            if (!OcrInit(err)) {
+                // 两个后端都失败了，关掉图片通道，避免每次取词都重试一遍。
+                g.caps.c2Model = false;
+                g.caps.c2WinRT = false;
+                fail = err;
+                return false;
+            }
+        }
 
     CapturedBgra cap;
     // 一条带就够：只看鼠标所在行，不试多档半径、不换行。
@@ -1216,7 +1229,8 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             UpdateTitle(hwnd);
             g.caps = ProbeCapabilities();
             // 模型首次加载要 1~3 秒；后台预热，避免用户第一次停鼠标时以为没取到。
-            if (g.caps.c2Model) {
+            // 模型缺失但有 WinRT 时也预热一次：OcrInit 会选中后备后端。
+            if (g.caps.c2Model || g.caps.c2WinRT) {
                 HANDLE pre = CreateThread(nullptr, 0, OcrPrewarmProc, nullptr, 0, nullptr);
                 if (pre) CloseHandle(pre);
             }
@@ -1383,9 +1397,13 @@ static LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (kw.empty()) kw = all;
                 StartSearch(kw);
             } else if (id == IDC_BTN_SET) {
-                std::wstring note = L"当前可用：控件文字";
-                if (g.caps.c2Model) note += L"、模型识别";
-                else note += L"（未找到模型，图片文字识别不可用）";
+            std::wstring note = L"当前可用：控件文字";
+            if (g.caps.c2Model) note += L"、模型识别";
+            if (g.caps.c2WinRT) note += g.caps.c2Model ? L"、系统 OCR（后备）"
+                                                      : L"、系统 OCR";
+            if (!g.caps.c2Model && !g.caps.c2WinRT) {
+                note += L"（未找到模型，系统 OCR 也不可用）";
+            }
                 if (ShowSettingsDialog(hwnd, g.settings, note)) {
                     SaveSettings(g.settings);
                     CacheSetLimitMB(g.settings.cacheMB);
