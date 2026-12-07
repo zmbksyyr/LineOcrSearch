@@ -98,9 +98,50 @@ static bool Fail(std::wstring& err, const wchar_t* msg) {
     return false;
 }
 
+// 把 Win32 错误码转成系统描述，便于区分「缺依赖(126)」「被拦截(5)」「格式错(193)」。
+static std::wstring WinErr(DWORD code) {
+    wchar_t* buf = nullptr;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                   FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code,
+                   MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT), (wchar_t*)&buf, 0, nullptr);
+    std::wstring s = buf ? buf : L"";
+    if (buf) LocalFree(buf);
+    while (!s.empty() && (s.back() == L'\r' || s.back() == L'\n')) s.pop_back();
+    return s;
+}
+
+// onnxruntime.dll 依赖 VC++ 2015-2022 运行库（msvcp140 / vcruntime140 / vcruntime140_1）。
+// 随包把它们放在同一 runtime 目录并显式加载，这样目标机器没装运行库也能用；
+// 同时把每个依赖的加载结果写进诊断串，失败时能一眼看出是哪个 DLL 出问题。
+// 引用有意不释放：让随包版本留在进程里，供 onnxruntime.dll 解析依赖。
+static std::wstring PreloadVcRuntime(const std::wstring& rtDir) {
+    // 按依赖顺序：vcruntime 系列不依赖 msvcp140，先加载它们。
+    static const wchar_t* names[] = {
+        L"vcruntime140.dll", L"vcruntime140_1.dll", L"msvcp140.dll"
+    };
+    std::wstring detail;
+    for (const wchar_t* name : names) {
+        std::wstring p = JoinPath(rtDir, name);
+        if (!FileExists(p)) {
+            detail += std::wstring(name) + L"=未随包 ";
+            continue;
+        }
+        HMODULE h = LoadLibraryExW(p.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
+        if (!h) {
+            DWORD e = GetLastError();
+            detail += std::wstring(name) + L"=失败(错误 " + std::to_wstring(e) +
+                      L"：" + WinErr(e) + L") ";
+        } else {
+            detail += std::wstring(name) + L"=OK ";
+        }
+    }
+    return detail;
+}
+
 // 只做 ONNX 一侧的初始化；返回 false 时 err 写明原因，由 OcrInit 决定是否降级。
 static bool InitOnnxEngine(std::wstring& err) {
-    std::wstring dllPath = JoinPath(SubDirPath(cfgpaths::kRuntimeDir), L"onnxruntime.dll");
+    std::wstring rtDir   = SubDirPath(cfgpaths::kRuntimeDir);
+    std::wstring dllPath = JoinPath(rtDir, L"onnxruntime.dll");
     std::wstring mdlPath = JoinPath(SubDirPath(cfgpaths::kModelDir), L"rec.onnx");
     std::wstring dicPath = JoinPath(SubDirPath(cfgpaths::kModelDir), L"ppocr_keys_v1.txt");
 
@@ -108,9 +149,16 @@ static bool InitOnnxEngine(std::wstring& err) {
     if (!FileExists(mdlPath)) return Fail(err, (std::wstring(L"缺少 ") + cfgpaths::kConfigDir + L"\\model\\rec.onnx").c_str());
     if (!FileExists(dicPath)) return Fail(err, (std::wstring(L"缺少 ") + cfgpaths::kConfigDir + L"\\model\\ppocr_keys_v1.txt").c_str());
 
+    std::wstring vcDetail = PreloadVcRuntime(rtDir);
+
     g_dll = LoadLibraryExW(dllPath.c_str(), nullptr,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!g_dll) return Fail(err, L"onnxruntime.dll 加载失败（可能缺 VC++ 运行库或被策略拦截）");
+    if (!g_dll) {
+        DWORD e = GetLastError();
+        std::wstring msg = L"onnxruntime.dll 加载失败：错误 " + std::to_wstring(e) +
+                           L"（" + WinErr(e) + L"）；VC 运行库：" + vcDetail;
+        return Fail(err, msg.c_str());
+    }
 
     typedef const OrtApiBase*(ORT_API_CALL* GetApiBaseFn)(void);
     GetApiBaseFn getBase = (GetApiBaseFn)GetProcAddress(g_dll, "OrtGetApiBase");
